@@ -6,8 +6,10 @@ import {
 } from '../common/contracts.js';
 import { CAPTURE_LIMIT } from '../capture/protocol.js';
 import { ImageCatalog } from '../images/catalog.js';
+import { ContainerCatalog, CONTAINER_LIMIT, CREDENTIAL_LIMIT } from '../containers/index.js';
 import { attributeCapture } from '../resolve/attribution.js';
 import { traceWindow } from '../resolve/trace.js';
+import { locateInstruction, rangeVerdict } from '../resolve/locate.js';
 import { compareReleases } from '../review/compare.js';
 import { POLICY_LIMIT, qualify, readPolicy } from '../review/qualification.js';
 import { fetchObject, publishFile, readMaybe, storeObject } from './files.js';
@@ -56,6 +58,26 @@ export function reviewSummary(record, report) {
     release: record.release,
     outcome: report.qualification.outcome,
     sources: report.sources,
+    containers: (report.containers ?? []).map(container => ({
+      digest: container.digest,
+      available: container.available,
+      credential: container.credential ?? null,
+      credentialId: container.credentialId ?? null,
+      pageSize: container.pageSize ?? null,
+      members: (container.members ?? []).map(member => ({
+        name: member.name,
+        index: member.index,
+        offset: member.offset,
+        length: member.length,
+        status: member.status,
+        digest: member.digest,
+        buildId: member.buildId ?? null,
+        arch: member.arch ?? null,
+        symbolCount: member.symbolCount ?? 0,
+      })),
+      unreportedCandidates: container.unreportedCandidates ?? [],
+      findings: container.findings ?? [],
+    })),
     phases: report.qualification.phases.map(phase => ({
       id: phase.id,
       profile: phase.profile,
@@ -74,14 +96,67 @@ export function reviewSummary(record, report) {
 export class CaseVault {
   #root;
   #catalog;
+  #containers;
 
   constructor(root) {
     this.#root = resolve(root);
     this.#catalog = new ImageCatalog(this.#root);
+    this.#containers = new ContainerCatalog(this.#root);
   }
 
   register(path) {
     return this.#catalog.register(path);
+  }
+
+  registerContainer(containerPath, credentialPath) {
+    return this.#containers.registerPair(containerPath, credentialPath);
+  }
+
+  registerBundle(directory) {
+    return this.#containers.registerBundle(directory);
+  }
+
+  async checkContainer(caseId, revision, containerPath, credentialPath) {
+    const { receipt, report } = await this.read(caseId, revision);
+    const pins = report.containers ?? [];
+    requireEvidence(pins.length > 0, 'CASE_NOT_FOUND',
+      `case ${caseId}/${receipt.revision} does not pin a container archive`);
+    const [containerBytes, credentialBytes] = await Promise.all([
+      boundedRead(containerPath, CONTAINER_LIMIT, 'container archive'),
+      boundedRead(credentialPath, CREDENTIAL_LIMIT, 'member boundary credential'),
+    ]);
+    const presentedDigest = sha256(containerBytes);
+    const pinned = pins.find(pin => pin.kind === 'container' && pin.digest === presentedDigest) ?? null;
+    const checked = await this.#containers.verifyPresented(containerBytes, credentialBytes, pinned);
+    return {
+      ok: true,
+      caseId,
+      revision: receipt.revision,
+      receipt: receipt.digest,
+      container: checked.descriptor,
+      pinnedContainers: pins.map(pin => ({ digest: pin.digest, credential: pin.credential ?? null })),
+    };
+  }
+
+  async locate(caseId, revision, address, sequence = null) {
+    const { receipt, report } = await this.read(caseId, revision);
+    const capture = await this.#get('capture', receipt.capture);
+    const images = this.#catalog.view(report.sources);
+    const containers = this.#containers.view(report.containers ?? []);
+    const located = await locateInstruction(capture, images, containers, address, { seq: sequence });
+    const verdict = sequence === null
+      ? located.eras.map(era => ({ sequence: era.sequence, mapping: era.mapping, verdict: rangeVerdict(era.frame), frame: era.frame }))
+      : { sequence: located.at.sequence, verdict: rangeVerdict(located.at.frame), frame: located.at.frame };
+    return {
+      caseId,
+      revision: receipt.revision,
+      receipt: receipt.digest,
+      address: located.address,
+      arch: located.arch,
+      pageSize: located.pageSize,
+      query: verdict,
+      eras: located.eras,
+    };
   }
 
   #case(caseId) {
@@ -93,14 +168,17 @@ export class CaseVault {
     return join(this.#root, 'objects', type);
   }
 
-  async #analysis(captureBytes, policyBytes, pins = null) {
+  async #analysis(captureBytes, policyBytes, imagePins = null, containerPins = null) {
     const policy = readPolicy(policyBytes);
-    const attribution = await attributeCapture(captureBytes, this.#catalog.view(pins));
+    const images = this.#catalog.view(imagePins);
+    const containers = this.#containers.view(containerPins);
+    const attribution = await attributeCapture(captureBytes, images, containers);
     return {
       schema: 1,
       header: attribution.header,
       seal: attribution.seal,
       sources: attribution.sources,
+      containers: containers.evidence(),
       policyDigest: sha256(policyBytes),
       qualification: qualify(attribution, policy),
     };
@@ -166,13 +244,16 @@ export class CaseVault {
     return report;
   }
 
-  async commit(caseId, expectedRevision, capturePath, policyPath) {
+  async commit(caseId, expectedRevision, capturePath, policyPath, options = {}) {
     integer(expectedRevision, 'expected revision', 0, MAX_REVISIONS);
     const directory = this.#case(caseId);
     const [captureBytes, policyBytes] = await Promise.all([
       boundedRead(capturePath, CAPTURE_LIMIT, 'raw capture'),
       boundedRead(policyPath, POLICY_LIMIT, 'review policy'),
     ]);
+    for (const credentialPath of options.credentials ?? []) {
+      await this.#containers.addCredentialFile(credentialPath);
+    }
     const report = await this.#analysis(captureBytes, policyBytes);
     const resultBytes = jsonBytes(report);
     const candidate = {
@@ -225,7 +306,7 @@ export class CaseVault {
       this.#get('capture', receipt.capture),
       this.#get('policy', receipt.policy),
     ]);
-    const replayed = await this.#analysis(captureBytes, policyBytes, report.sources);
+    const replayed = await this.#analysis(captureBytes, policyBytes, report.sources, report.containers ?? []);
     requireEvidence(sha256(jsonBytes(replayed)) === receipt.result, 'EVIDENCE_INTEGRITY',
       'recomputed evidence differs from the recorded review');
     return { replayed: true, ...reviewSummary(receipt, replayed) };
@@ -234,7 +315,8 @@ export class CaseVault {
   async trace(caseId, revision, first, last) {
     const { receipt, report } = await this.read(caseId, revision);
     const capture = await this.#get('capture', receipt.capture);
-    const timeline = await traceWindow(capture, this.#catalog.view(report.sources), first, last);
+    const timeline = await traceWindow(capture, this.#catalog.view(report.sources), first, last,
+      this.#containers.view(report.containers ?? []));
     requireEvidence(timeline.run === receipt.run && timeline.interval.sealedAt === report.seal.sequence,
       'EVIDENCE_INTEGRITY', 'trace window belongs to a different sealed capture');
     return { caseId, revision: receipt.revision, receipt: receipt.digest, ...timeline };

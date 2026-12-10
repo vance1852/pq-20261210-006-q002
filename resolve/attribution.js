@@ -24,7 +24,7 @@ function linkAddress(image, mapping, lookup, pageSize) {
   return { virtual, segment, fileOffset };
 }
 
-async function resolveFrame(frame, header, epochs, images) {
+async function resolveFrame(frame, header, epochs, images, containers = null) {
   const pc = hex(frame.pc);
   const { role } = frame;
   if (role === 'return' && frame.pc === 0n) return { pc, role, reason: 'invalid-return' };
@@ -36,6 +36,10 @@ async function resolveFrame(frame, header, epochs, images) {
   evidence.image = mapping.image;
   evidence.mapping = mapping.id;
   evidence.installedAt = mapping.installedAt;
+  if (containers) {
+    const containerFrame = await containers.resolveFrame({ mapping, lookup, header, evidence });
+    if (containerFrame) return containerFrame;
+  }
   const image = await images.lookup(mapping.image);
   if (!image) return { ...evidence, reason: 'image-unavailable' };
   evidence.buildId = image.buildId;
@@ -56,11 +60,15 @@ async function resolveFrame(frame, header, epochs, images) {
   };
 }
 
-export async function resolveFrames(frames, header, epochs, images) {
+export async function resolveFrames(frames, header, epochs, images, containers = null) {
   const evidence = [];
-  for (const frame of frames) evidence.push(await resolveFrame(frame, header, epochs, images));
+  for (const frame of frames) {
+    evidence.push(await resolveFrame(frame, header, epochs, images, containers));
+  }
   return evidence;
 }
+
+export { resolveFrame };
 
 function collect(map, reason, weight, example) {
   const existing = map.get(reason);
@@ -104,7 +112,8 @@ class PhaseEvidence {
       return 0;
     }
     this.#resolved += weight;
-    const identity = `${leaf.image}/${leaf.symbolStart}`;
+    const identityImage = leaf.member?.digest ?? leaf.image;
+    const identity = `${identityImage}/${leaf.symbolStart}`;
     const known = this.#symbols.get(identity);
     if (known) {
       known.weight += weight;
@@ -114,9 +123,20 @@ class PhaseEvidence {
       'phase exceeds the distinct leaf-function limit');
     this.#symbols.set(identity, {
       name: leaf.symbol,
-      image: leaf.image,
+      image: identityImage,
       start: leaf.symbolStart,
       weight,
+      ...(leaf.member ? {
+        member: {
+          name: leaf.member.name,
+          source: leaf.member.source,
+          offset: leaf.member.offset,
+          digest: leaf.member.digest,
+          credentialState: leaf.member.credentialState,
+          status: leaf.member.status,
+          container: leaf.container?.digest ?? leaf.image,
+        },
+      } : {}),
       example: { seq, frames },
     });
     return 1;
@@ -138,7 +158,7 @@ class PhaseEvidence {
   }
 }
 
-export async function attributeCapture(bytes, images) {
+export async function attributeCapture(bytes, images, containers = null) {
   const { header, events } = readCapture(bytes);
   const epochs = new MappingEpochs();
   const phases = new Map(header.phases.map(phase => [phase.id, new PhaseEvidence()]));
@@ -147,7 +167,7 @@ export async function attributeCapture(bytes, images) {
   for (const event of events) {
     epochs.accept(event);
     if (event.kind === 'sample') {
-      const frames = await resolveFrames(event.frames, header, epochs, images);
+      const frames = await resolveFrames(event.frames, header, epochs, images, containers);
       distinct += phases.get(event.phase).addSample(event, frames);
       requireEvidence(distinct <= MAX_CAPTURE_SYMBOLS, 'INPUT_LIMIT',
         'capture exceeds the distinct phase and function limit');

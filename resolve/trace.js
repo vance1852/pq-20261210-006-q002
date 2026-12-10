@@ -15,7 +15,7 @@ function archivedMapping(mapping) {
   };
 }
 
-async function explain(event, header, epochs, images) {
+async function explain(event, header, epochs, images, containers) {
   const position = { sequence: event.seq, phase: event.phase, kind: event.kind };
   switch (event.kind) {
     case 'map':
@@ -27,7 +27,7 @@ async function explain(event, header, epochs, images) {
     case 'gap':
       return { ...position, lostSamples: event.lostSamples, invalidatesActiveInventory: true };
     case 'sample': {
-      const frames = await resolveFrames(event.frames, header, epochs, images);
+      const frames = await resolveFrames(event.frames, header, epochs, images, containers);
       return {
         ...position,
         weight: event.weight,
@@ -43,7 +43,7 @@ async function explain(event, header, epochs, images) {
   }
 }
 
-export async function traceWindow(bytes, images, first, last) {
+export async function traceWindow(bytes, images, first, last, containers = null) {
   integer(first, 'first sequence', 1, MAX_RECORDS);
   integer(last, 'last sequence', first, MAX_RECORDS);
   requireEvidence(last - first < MAX_SLICE, 'INPUT_LIMIT', `trace permits at most ${MAX_SLICE} records`);
@@ -56,7 +56,9 @@ export async function traceWindow(bytes, images, first, last) {
   for (const event of events) {
     if (event.seq === first) before = epochs.checkpoint();
     epochs.accept(event);
-    if (event.seq >= first && event.seq <= last) records.push(await explain(event, header, epochs, images));
+    if (event.seq >= first && event.seq <= last) {
+      records.push(await explain(event, header, epochs, images, containers));
+    }
     if (event.seq === last) after = epochs.checkpoint();
     if (event.kind === 'seal') seal = event.seq;
   }

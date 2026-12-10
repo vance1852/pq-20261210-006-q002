@@ -5,16 +5,23 @@ const usage = `Airbench ground-rig evidence review
 
 Usage:
   node bin/airbench.js --vault DIRECTORY register ELF
-  node bin/airbench.js --vault DIRECTORY commit CASE EXPECTED_REVISION CAPTURE POLICY
+  node bin/airbench.js --vault DIRECTORY register-container CONTAINER CREDENTIAL
+  node bin/airbench.js --vault DIRECTORY register-bundle DOSSIER_DIRECTORY
+  node bin/airbench.js --vault DIRECTORY commit CASE EXPECTED_REVISION CAPTURE POLICY [CREDENTIAL ...]
   node bin/airbench.js --vault DIRECTORY history CASE
   node bin/airbench.js --vault DIRECTORY show CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY inspect CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY replay CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY trace CASE REVISION FIRST_SEQUENCE LAST_SEQUENCE
+  node bin/airbench.js --vault DIRECTORY locate CASE REVISION ADDRESS [SEQUENCE]
+  node bin/airbench.js --vault DIRECTORY check-container CASE REVISION CONTAINER CREDENTIAL
   node bin/airbench.js --vault DIRECTORY compare BASE_CASE BASE_REVISION CANDIDATE_CASE CANDIDATE_REVISION
 
 Revision 0 is the expected revision for a new case. A comparison uses two explicit revisions.
 Show returns phase decisions. Inspect returns the full attribution evidence.
+Container flows bind a flat container file to an external member-boundary credential;
+locate reports whether an instruction is in a verified member, container padding or an
+indeterminate range. check-container re-verifies a presented archive against a fixed revision.
 `;
 
 function revision(value, optional = false, zeroAllowed = false) {
@@ -27,12 +34,16 @@ function revision(value, optional = false, zeroAllowed = false) {
 
 const counts = new Map([
   ['register', [1, 1]],
-  ['commit', [4, 4]],
+  ['register-container', [2, 2]],
+  ['register-bundle', [1, 1]],
+  ['commit', [4, 6]],
   ['history', [1, 1]],
   ['show', [1, 2]],
   ['inspect', [1, 2]],
   ['replay', [1, 2]],
   ['trace', [4, 4]],
+  ['locate', [3, 4]],
+  ['check-container', [4, 4]],
   ['compare', [4, 4]],
 ]);
 
@@ -45,12 +56,18 @@ function readCommand(args) {
 }
 
 async function run(args) {
-  const { vault, command, values: [first, second, third, fourth] } = readCommand(args);
+  const { vault, command, values } = readCommand(args);
+  const [first, second, third, fourth] = values;
   switch (command) {
     case 'register':
       return vault.register(first);
+    case 'register-container':
+      return vault.registerContainer(first, second);
+    case 'register-bundle':
+      return vault.registerBundle(first);
     case 'commit':
-      return vault.commit(first, revision(second, false, true), third, fourth);
+      return vault.commit(first, revision(second, false, true), third, fourth,
+        { credentials: values.slice(4) });
     case 'history':
       return { caseId: first, records: await vault.history(first) };
     case 'show': {
@@ -65,6 +82,16 @@ async function run(args) {
       requireEvidence(/^[1-9][0-9]{0,4}$/.test(third) && /^[1-9][0-9]{0,4}$/.test(fourth),
         'USAGE', 'trace sequence bounds must be positive integers');
       return vault.trace(first, revision(second), Number(third), Number(fourth));
+    case 'locate': {
+      let sequence = null;
+      if (values.length === 4) {
+        requireEvidence(/^[1-9][0-9]{0,4}$/.test(fourth), 'USAGE', 'locate sequence must be a positive integer');
+        sequence = Number(fourth);
+      }
+      return vault.locate(first, revision(second), third, sequence);
+    }
+    case 'check-container':
+      return vault.checkContainer(first, revision(second), third, fourth);
     case 'compare':
       return vault.compare(first, revision(second), third, revision(fourth));
   }

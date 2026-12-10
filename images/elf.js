@@ -248,12 +248,28 @@ export function inspectElf(bytes) {
   const buildId = buildIdentity(bytes, notes, sectionTable);
   const symbols = functionSymbols(bytes, sectionTable, loads);
   const regions = symbolRegions(symbols);
+  const maxEnd = (a, b) => (a > b ? a : b);
+  let fileEnd = BigInt(ELF_HEADER);
+  fileEnd = maxEnd(fileEnd, info.programOffset + BigInt(info.programCount) * BigInt(info.programSize));
+  fileEnd = maxEnd(fileEnd, info.sectionOffset + BigInt(info.sectionCount) * BigInt(info.sectionSize));
+  for (const segment of loads) fileEnd = maxEnd(fileEnd, segment.offset + segment.length);
+  for (const note of notes) fileEnd = maxEnd(fileEnd, BigInt(note.start) + BigInt(note.size));
+  for (const section of sectionTable) {
+    if (section.start !== null) fileEnd = maxEnd(fileEnd, BigInt(section.start) + section.size);
+  }
   return {
     arch: info.arch,
     type: info.type,
     buildId,
     loads,
+    fileSpan: Number(fileEnd),
     symbolCount: symbols.length,
+    symbolList: symbols.map(symbol => ({
+      name: symbol.name,
+      aliases: symbol.aliases,
+      start: hex(symbol.start),
+      end: hex(symbol.end),
+    })),
     symbolAt(virtualAddress) {
       const region = regionAt(regions, virtualAddress);
       if (!region) return { reason: 'no-symbol' };
